@@ -1,43 +1,35 @@
-import { authorizeCron, pushLineText, redis } from "./_daily.js";
+import {
+  authorizeCron,
+  cronAuthDiagnostic,
+  pushLineText,
+  redis,
+  subscriberTargets,
+} from "./_daily.js";
 
-const MARKER = "whattoeat:message:hello-test:2026-12-16";
-const EXPIRES = Date.parse("2026-12-16T08:00:00Z");
-const MARKER_TTL = 604800;
+const MARKER = "whattoeat:message:android-map-fixed:2026-11-23";
+const MESSAGE = "地圖功能已修復，請再試試看。";
 
 export default async function handler(req, res) {
   if (req.method !== "POST")
     return res.status(405).json({ error: "Method not allowed" });
-  if (!authorizeCron(req))
-    return res.status(401).json({ error: "Unauthorized" });
-  if (Date.now() >= EXPIRES)
-    return res.status(410).json({ error: "Test window closed" });
-
+  if (!authorizeCron(req)) return res.status(401).json(cronAuthDiagnostic(req));
   try {
-    const targets = [...new Set(
-      (await redis("SMEMBERS", "whattoeat:lineSubscribers")) || [],
-    )].filter((target) => typeof target === "string" && target.length > 0);
-    if (!targets.length) return res.status(200).json({ sent: 0, failed: 0 });
-
-    const acquired = await redis("SET", MARKER, "started", "NX", "EX", MARKER_TTL);
-    if (acquired !== "OK") {
-      const record = await redis("GET", MARKER);
-      const match = /^complete:(\d+):(\d+)$/.exec(String(record));
-      if (!match) return res.status(409).json({ error: "Already attempted; no retry" });
-      return res.status(Number(match[2]) ? 502 : 200).json({
-        sent: Number(match[1]), failed: Number(match[2]), skipped: true,
-      });
+    const targets = await subscriberTargets();
+    if (!targets.length)
+      return res.status(409).json({ error: "目前沒有 LINE 訂閱者" });
+    const firstRun = await redis("SET", MARKER, "sending", "NX", "EX", 604800);
+    if (firstRun !== "OK")
+      return res.status(200).json({ skipped: true, reason: "already-sent" });
+    try {
+      const sent = await pushLineText(MESSAGE, targets);
+      await redis("SET", MARKER, "sent", "EX", 31536000);
+      return res.status(200).json({ sent });
+    } catch (error) {
+      await redis("DEL", MARKER);
+      throw error;
     }
-
-    const outcomes = await Promise.allSettled(
-      targets.map((target) => pushLineText("你好 測試", [target])),
-    );
-    const sent = outcomes.filter((outcome) => outcome.status === "fulfilled").length;
-    const failed = outcomes.length - sent;
-    // Keep the lock after errors too: never resend to recipients with unknown status.
-    await redis("SET", MARKER, `complete:${sent}:${failed}`, "XX", "EX", MARKER_TTL);
-    return res.status(failed ? 502 : 200).json({ sent, failed });
-  } catch {
-    console.error("One-time LINE test failed");
-    return res.status(500).json({ error: "One-time LINE test failed; do not retry" });
+  } catch (error) {
+    console.error("Return announcement failed:", error);
+    return res.status(500).json({ error: error.message });
   }
 }
