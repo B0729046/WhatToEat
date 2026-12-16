@@ -50,16 +50,25 @@ const helpText = [
   "小葉葉｜可用功能",
   "「戰況」查看今日領先餐廳、雙方票數與共同選擇。",
   "「催票」提醒尚未投票的另一位。",
-  "也可以傳「請提醒威威，今天想吃○○」或把名字換成小蘇蘇。",
+  "也可以直接說「請小蘇蘇投票」或「請提醒威威，今天想吃○○」。",
   "投票網站：https://what-to-eat-chi-pink.vercel.app/",
 ].join("\n");
 
 const nudgePattern =
   /^(?:請\s*)?(?:幫我\s*)?(?:使用\s*催票功能\s*)?(?:提醒\s*(威威|小蘇蘇)(?:\s*(?:快來)?投票)?|(?:向\s*)?(威威|小蘇蘇)\s*催票|催票\s*(威威|小蘇蘇))(?:(?:\s*[,，:：]\s*|\s*)今天\s*想吃\s*(.+?))?[。！!]*$/u;
+const askPersonToVote =
+  /^(?:麻煩\s*|請\s*(?:幫我\s*)?|幫我\s*)(?:請\s*|叫\s*|催\s*)?(威威|小蘇蘇)\s*(?:快(?:點|來)\s*|記得\s*|去\s*|來\s*)?投票(?:\s*一下)?(?:\s*吧)?(?:(?:\s*[,，:：]\s*|\s*)今天\s*想吃\s*(.+?))?[。！!]*$/u;
+const todayClarification = /^(?:今天|今大)[?？。！!]*$/u;
+const dinnerQuestion =
+  /^(?:今天|今晚|今天晚上)(?:想吃|要吃|吃)(?:什麼|哪[間家])(?:好|呢|啊|呀)?[?？。！!]*$/u;
 
 function parseNudge(message, command) {
-  if (command === "催票") return {};
+  if (/^(?:(?:請)?幫我|麻煩|請)?催票(?:一下)?[。！!]*$/u.test(command))
+    return {};
   if (isAiControlRequest(message)) return null;
+  const politeRequest = message.match(/^可以\s*((?:請|幫我).+?)\s*嗎[？?]?$/u);
+  const direct = (politeRequest?.[1] || message).match(askPersonToVote);
+  if (direct) return { recipient: direct[1], restaurant: direct[2]?.trim() };
   const match = message.match(nudgePattern);
   if (!match) return null;
   return {
@@ -226,6 +235,25 @@ async function handleEvent(event) {
     const nudge = parseNudge(message, command);
     if (nudge) {
       await handleNudge(event, nudge);
+      return;
+    }
+    if (todayClarification.test(command)) {
+      await replyLineMessage(
+        event.replyToken,
+        "你是想問今天吃什麼，還是想看今天的投票結果？",
+      );
+      return;
+    }
+    if (dinnerQuestion.test(command)) {
+      const status = await todayVoteStatus();
+      const { leaders } = safeVoteContext(status, [target, event.replyToken]);
+      const suggestion =
+        leaders.length === 0
+          ? "今天還沒有餐廳領先。你想吃飯、吃麵，還是有別的想法？"
+          : status.leaders.length === 1
+            ? `照目前的投票，我會先選「${leaders[0]}」（${status.highestVotes}票）。`
+            : `目前 ${leaders.join("、")}等店並列第一，各${status.highestVotes}票。你比較想吃哪間？`;
+      await replyLineMessage(event.replyToken, suggestion);
       return;
     }
     if (

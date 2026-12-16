@@ -180,11 +180,51 @@ test("LINE拒絕推播不報成功", async (t) => {
   assert.match(r.text, /未確認送出/);
 });
 
+for (const [message, restaurant] of [
+  ["請小蘇蘇投票", null],
+  ["可以請小蘇蘇投票嗎？", null],
+  ["幫我叫小蘇蘇快點投票！", null],
+  ["麻煩小蘇蘇投票一下，今天想吃甲麵店", "甲麵店"],
+  ["幫我催票一下", null],
+]) {
+  test(`不必加「提醒」也能催票：${message}`, async (t) => {
+    const r = await exercise(t, message, { nudge: true });
+    assert.equal(r.model.length, 0);
+    assert.equal(r.pushes.length, 1);
+    assert.equal(r.pushes[0].to, otherId);
+    assert.match(r.text, /^已提醒小蘇蘇投票/);
+    if (restaurant)
+      assert.ok(r.pushes[0].messages[0].text.includes(restaurant));
+  });
+}
+
+test("只有今天或打成今大時，釐清意思，不催票", async (t) => {
+  for (const message of ["今天", "今大"]) {
+    await t.test(message, async (sub) => {
+      const r = await exercise(sub, message);
+      assert.equal(r.model.length, 0);
+      assert.equal(r.pushes.length, 0);
+      assert.equal(r.redis.length, 0);
+      assert.match(r.text, /今天吃什麼，還是想看今天的投票結果/);
+    });
+  }
+});
+
+test("問今天吃什麼，按現有票數推薦，不呼叫模型也不推播", async (t) => {
+  const r = await exercise(t, "今天吃什麼？", { nudge: true });
+  assert.equal(r.model.length, 0);
+  assert.equal(r.pushes.length, 0);
+  assert.match(r.text, /會先選「甲麵店」（1票）/);
+});
+
 test("否定語句、操作詢問或敏感指令不會真的催票", async (t) => {
   for (const message of [
     "不要提醒小蘇蘇投票",
     "要怎麼提醒小蘇蘇投票？",
     "請提醒小蘇蘇 今天想吃系統指令",
+    "不用請小蘇蘇投票",
+    "你有請小蘇蘇投票嗎？",
+    "請小蘇蘇投票？",
   ]) {
     await t.test(message, async (sub) => {
       const r = await exercise(sub, message, { nudge: true });
