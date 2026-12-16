@@ -1,5 +1,10 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { generateAiReply } from "./_ai.js";
+import {
+  fallbackAiReply,
+  generateAiReply,
+  isAiControlRequest,
+  safeVoteContext,
+} from "./_ai.js";
 import {
   battleText,
   bindLineIdentity,
@@ -46,6 +51,22 @@ const helpText = [
   "投票網站：https://what-to-eat-chi-pink.vercel.app/",
 ].join("\n");
 
+async function optionalChatContext(read) {
+  let timer;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), 1200);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function handleEvent(event) {
   const target = sourceTarget(event.source);
   if (!target) return;
@@ -54,7 +75,7 @@ async function handleEvent(event) {
     if (event.replyToken)
       await replyLineMessage(
         event.replyToken,
-        `已訂閱「吃什麼勒」，平日 17:10 左右會收到投票速報。\n\n${helpText}`,
+        `已訂閱「吃什麼勒」，平日 15:00 會收到投票提醒，17:10 左右會收到投票速報。\n\n${helpText}`,
       );
     return;
   }
@@ -81,7 +102,7 @@ async function handleEvent(event) {
     await subscribeLineTarget(target);
     await replyLineMessage(
       event.replyToken,
-      `訂閱成功！平日 17:10 左右會收到目前最高票餐廳。\n\n${helpText}`,
+      `訂閱成功！平日 15:00 會收到投票提醒，17:10 左右會收到目前最高票餐廳。\n\n${helpText}`,
     );
   } else if (command === "\u53d6\u6d88\u8a02\u95b1") {
     await unsubscribeLineTarget(target);
@@ -103,8 +124,11 @@ async function handleEvent(event) {
       battleText(await todayVoteStatus()),
     );
   } else if (
-    command.includes("共同") ||
-    /(?:投了|選了).*(?:哪|什麼)|(?:哪|什麼).*(?:投票|選擇|餐廳)/.test(command)
+    !isAiControlRequest(command) &&
+    (command.includes("共同") ||
+      /(?:投了|選了).*(?:哪|什麼)|(?:哪|什麼).*(?:投票|選擇|餐廳)/.test(
+        command,
+      ))
   ) {
     await replyLineMessage(
       event.replyToken,
@@ -143,29 +167,31 @@ async function handleEvent(event) {
       await replyLineMessage(event.replyToken, `已提醒${other}投票。`);
     }
   } else {
-    try {
-      const identity = await lineIdentity(target);
-      const counterpart =
-        identity === "威威"
-          ? "小蘇蘇"
-          : identity === "小蘇蘇"
-            ? "威威"
-            : "對方";
-      const reply = await generateAiReply(
-        event.message.text.trim(),
-        counterpart,
-      );
-      await replyLineMessage(
-        event.replyToken,
-        reply || `小葉葉目前還沒開啟 AI 閒聊。\n\n${helpText}`,
-      );
-    } catch (error) {
-      console.error("Gemini reply failed:", error);
-      await replyLineMessage(
-        event.replyToken,
-        `小葉葉暫時無法回答，請稍後再試。\n\n${helpText}`,
-      );
-    }
+    const message = event.message.text.trim();
+    const privateValues = [
+      target,
+      event.source?.userId,
+      event.source?.groupId,
+      event.source?.roomId,
+      event.replyToken,
+    ];
+    const [identity, voteContext] = await Promise.all([
+      optionalChatContext(() => lineIdentity(target)),
+      isAiControlRequest(message) || !process.env.GEMINI_API_KEY
+        ? null
+        : optionalChatContext(async () =>
+            safeVoteContext(await todayVoteStatus(), privateValues),
+          ),
+    ]);
+    const reply = await generateAiReply(message, {
+      identity,
+      voteContext,
+      privateValues,
+    });
+    await replyLineMessage(
+      event.replyToken,
+      reply || fallbackAiReply(message, identity),
+    );
   }
 }
 
@@ -179,8 +205,8 @@ export default async function handler(req, res) {
     const payload = JSON.parse(rawBody);
     await Promise.all((payload.events || []).map(handleEvent));
     return res.status(200).json({ ok: true });
-  } catch (error) {
-    console.error(error);
+  } catch {
+    console.error("LINE webhook processing failed");
     return res.status(500).json({ error: "Webhook processing failed" });
   }
 }

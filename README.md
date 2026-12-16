@@ -29,6 +29,7 @@
 
 Vercel Cron 會執行下列排程：
 
+- 週一至週五 UTC 07:00（台北時間 15:00）呼叫 `/api/remind`，提醒訂閱者記得投票。
 - 每天 UTC 09:10（台北時間 17:10）呼叫 `/api/notify`，透過 LINE Messaging API 推播目前最高票。
 - Vercel Hobby 排程可能在 17 點這一小時內執行；API 只接受平日 17:05～17:59，週末與其他時段會略過。
 - 用餐紀錄不會由排程自動建立，請在網站的「用餐歷史」手動新增。
@@ -50,8 +51,8 @@ LINE Notify 已停止服務，本專案改用 LINE Official Account 的 Messagin
 
 兩位使用者各自傳送「我是威威」或「我是小蘇蘇」完成身分綁定。傳送「催票」會提醒尚未投票的另一位，傳送「戰況」會即時回覆目前領先、各自票數與共同選擇。
 
-投票速報只會在週一至週五的台北時間 17 點推播。週末仍可手動投票與使用 LINE 指令。Vercel 會自動使用專案環境變數 `CRON_SECRET` 驗證排程請求。
+投票提醒與速報只會在週一至週五的台北時間 15:00、17:10 推播。週末仍可手動投票與使用 LINE 指令。Vercel 會自動使用專案環境變數 `CRON_SECRET` 驗證排程請求。
 
 ## Gemini 閒聊
 
-在 Vercel 設定 `GEMINI_API_KEY` 後，LINE 固定指令以外的文字會交給 Gemini 回覆。預設模型為 `gemini-2.5-flash-lite`，可用選填的 `GEMINI_MODEL` 覆寫。只有使用者當次輸入的文字會送往 Gemini，不會傳送 LINE 身分、票數、餐廳或用餐紀錄。
+在 Vercel 設定 `GEMINI_API_KEY` 後，LINE 固定指令以外的文字會交給 Gemini 回覆。預設模型為 `gemini-2.5-flash-lite`，可用選填的 `GEMINI_MODEL` 覆寫。請求只包含經遮蔽的當次文字、綁定暱稱及今日投票摘要（票數、領先餐廳、共同選擇）；不傳 LINE ID、回覆憑證、完整 Redis 資料或用餐紀錄。模型欠缺設定、逾時或回應異常時，小葉葉仍會用繁體中文回覆。AI 不執行投票、催票、訂閱或其他管理操作。

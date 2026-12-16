@@ -4,7 +4,11 @@ import test from "node:test";
 import { generateAiReply } from "../api/_ai.js";
 import finalizeHandler from "../api/finalize.js";
 import lineWebhookHandler from "../api/line-webhook.js";
-import { isTaipeiReportWindow, voteDetailsText } from "../api/_daily.js";
+import {
+  isTaipeiAfternoonReminderWindow,
+  isTaipeiReportWindow,
+  voteDetailsText,
+} from "../api/_daily.js";
 import {
   findDuplicateRestaurant,
   mealDateConflict,
@@ -178,8 +182,8 @@ test("Gemini 回應請求與文字解析正常", async () => {
   };
   try {
     assert.equal(
-      await generateAiReply("今天吃什麼？", "小蘇蘇"),
-      "小葉葉測試回覆",
+      await generateAiReply("今天吃什麼？", { identity: "威威" }),
+      "威威，小葉葉在這～測試回覆",
     );
   } finally {
     globalThis.fetch = originalFetch;
@@ -281,6 +285,21 @@ test("LINE 速報只允許平日台北時間 17:10 左右發送", () => {
   );
   assert.equal(
     isTaipeiReportWindow(new Date("2026-10-10T17:10:00+08:00")),
+    false,
+  );
+});
+
+test("LINE 投票提醒只允許平日台北時間 15 點發送", () => {
+  assert.equal(
+    isTaipeiAfternoonReminderWindow(new Date("2026-12-03T15:00:00+08:00")),
+    true,
+  );
+  assert.equal(
+    isTaipeiAfternoonReminderWindow(new Date("2026-12-03T14:59:00+08:00")),
+    false,
+  );
+  assert.equal(
+    isTaipeiAfternoonReminderWindow(new Date("2026-12-05T15:00:00+08:00")),
     false,
   );
 });

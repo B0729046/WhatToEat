@@ -48,6 +48,19 @@ export function isTaipeiReportWindow(date = new Date()) {
   );
 }
 
+export function isTaipeiAfternoonReminderWindow(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Taipei",
+    weekday: "short",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const value = Object.fromEntries(
+    parts.map((part) => [part.type, part.value]),
+  );
+  return !["Sat", "Sun"].includes(value.weekday) && Number(value.hour) === 15;
+}
+
 export async function redis(...command) {
   if (!REST_URL || !REST_TOKEN)
     throw new Error(
@@ -316,6 +329,29 @@ export async function sendScheduledReminder(phase) {
   ).filter(Boolean);
   const sent = await pushLineText(text, directTargets);
   return { sent, missing, phase };
+}
+
+export async function pushAfternoonVoteReminder() {
+  if (!isTaipeiAfternoonReminderWindow())
+    return { skipped: true, reason: "outside-weekday-15-window" };
+  const targets = await lineTargets();
+  if (!targets.length)
+    return { skipped: true, reason: "no-subscribers", subscribers: 0 };
+  const day = taipeiDay();
+  const marker = `whattoeat:reminder:${day}:15:00`;
+  const firstRun = await redis("SET", marker, "sending", "NX", "EX", 172800);
+  if (firstRun !== "OK") return { skipped: true, reason: "already-sent", day };
+  try {
+    const sent = await pushLineText(
+      "來挑挑今晚吃什麼吧，不然每次都會忘記投票。",
+      targets,
+    );
+    await redis("SET", marker, "sent", "EX", 172800);
+    return { day, sent };
+  } catch (error) {
+    await redis("DEL", marker);
+    throw error;
+  }
 }
 
 export async function pushLineLeaders() {
