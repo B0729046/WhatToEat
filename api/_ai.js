@@ -9,7 +9,7 @@ export function isAiControlRequest(text) {
   );
 }
 
-function withoutSecrets(text, privateValues = []) {
+export function withoutSecrets(text, privateValues = []) {
   const secrets = Object.entries(process.env)
     .filter(([key]) =>
       /(?:TOKEN|SECRET|PASSWORD|(?:GEMINI|LINE|UPSTASH|VERCEL|KV)_.*(?:KEY|ID|URL))$/i.test(

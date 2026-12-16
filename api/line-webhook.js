@@ -1,9 +1,10 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import {
   fallbackAiReply,
   generateAiReply,
   isAiControlRequest,
   safeVoteContext,
+  withoutSecrets,
 } from "./_ai.js";
 import {
   battleText,
@@ -12,6 +13,7 @@ import {
   lineIdentity,
   lineTargetForUser,
   pushLineText,
+  redis,
   replyLineMessage,
   subscribeLineTarget,
   todayVoteStatus,
@@ -48,8 +50,104 @@ const helpText = [
   "小葉葉｜可用功能",
   "「戰況」查看今日領先餐廳、雙方票數與共同選擇。",
   "「催票」提醒尚未投票的另一位。",
+  "也可以傳「請提醒威威，今天想吃○○」或把名字換成小蘇蘇。",
   "投票網站：https://what-to-eat-chi-pink.vercel.app/",
 ].join("\n");
+
+const nudgePattern =
+  /^(?:請\s*)?(?:幫我\s*)?(?:使用\s*催票功能\s*)?(?:提醒\s*(威威|小蘇蘇)(?:\s*(?:快來)?投票)?|(?:向\s*)?(威威|小蘇蘇)\s*催票|催票\s*(威威|小蘇蘇))(?:(?:\s*[,，:：]\s*|\s*)今天\s*想吃\s*(.+?))?[。！!]*$/u;
+
+function parseNudge(message, command) {
+  if (command === "催票") return {};
+  if (isAiControlRequest(message)) return null;
+  const match = message.match(nudgePattern);
+  if (!match) return null;
+  return {
+    recipient: match[1] || match[2] || match[3],
+    restaurant: match[4]?.trim(),
+  };
+}
+
+async function handleNudge(event, nudge) {
+  const { source, replyToken } = event;
+  const reply = (text) => replyLineMessage(replyToken, text);
+  if (source?.type !== "user" || !source.userId) {
+    await reply("請在與小葉葉的LINE一對一聊天使用催票。");
+    return;
+  }
+  const sender = source.userId;
+  const { restaurant, recipient } = nudge;
+  if (
+    restaurant !== undefined &&
+    (!/^[\p{L}\p{N} ・·&'’()（）-]{1,48}$/u.test(restaurant) ||
+      restaurant !== withoutSecrets(restaurant, [sender, replyToken]))
+  ) {
+    await reply("餐廳請只填店名，不附連結或其他內容。這次沒有發送。");
+    return;
+  }
+  const identity = await lineIdentity(sender);
+  if (
+    !["威威", "小蘇蘇"].includes(identity) ||
+    (await lineTargetForUser(identity)) !== sender
+  ) {
+    await reply("請先完成綁定：傳「我是威威」或「我是小蘇蘇」。");
+    return;
+  }
+  const other = identity === "威威" ? "小蘇蘇" : "威威";
+  if (recipient && recipient !== other) {
+    await reply(
+      `你是${identity}，催票只能提醒另一位（${other}）。這次沒有發送。`,
+    );
+    return;
+  }
+  const status = await todayVoteStatus();
+  if (status.counts[identity] === 0) {
+    await reply("請先完成自己的投票，再使用催票功能。");
+    return;
+  }
+  if (status.counts[other] > 0) {
+    await reply(`${other}今天已投票，不會重複提醒。\n\n${battleText(status)}`);
+    return;
+  }
+  const recipientTarget = await lineTargetForUser(other);
+  if (
+    !/^U[\da-f]{32}$/i.test(recipientTarget || "") ||
+    recipientTarget === sender ||
+    (await lineIdentity(recipientTarget)) !== other ||
+    !(await isLineSubscribed(recipientTarget))
+  ) {
+    await reply(`${other}尚未完成LINE綁定或未訂閱，目前無法提醒。`);
+    return;
+  }
+
+  // LINE can redeliver a webhook even after the push has already been sent.
+  if (event.webhookEventId) {
+    const id = createHash("sha256").update(event.webhookEventId).digest("hex");
+    const claimed = await redis(
+      "SET",
+      `whattoeat:nudge:${id}`,
+      "1",
+      "NX",
+      "EX",
+      86400,
+    );
+    if (claimed !== "OK") return;
+  }
+  const text = restaurant
+    ? `${identity}今天想吃「${restaurant}」，想請${other}也投票選一下。\n投票：https://what-to-eat-chi-pink.vercel.app/`
+    : `${identity}已完成投票，想請${other}也選擇今天想吃的餐廳。`;
+  try {
+    await pushLineText(text, [recipientTarget]);
+  } catch {
+    await reply(
+      `LINE未確認送出給${other}。請先確認對方有沒有收到，再決定是否重試。`,
+    );
+    return;
+  }
+  await reply(
+    `已提醒${other}投票${restaurant ? `，並附上「${restaurant}」` : ""}。`,
+  );
+}
 
 async function optionalChatContext(read) {
   let timer;
@@ -84,7 +182,8 @@ async function handleEvent(event) {
     return;
   }
   if (event.type !== "message" || event.message?.type !== "text") return;
-  const command = event.message.text.trim().replace(/\s+/g, "");
+  const message = event.message.text.trim();
+  const command = message.replace(/\s+/g, "");
   if (["功能", "說明", "help"].includes(command.toLowerCase())) {
     await replyLineMessage(event.replyToken, helpText);
     return;
@@ -123,51 +222,25 @@ async function handleEvent(event) {
       event.replyToken,
       battleText(await todayVoteStatus()),
     );
-  } else if (
-    !isAiControlRequest(command) &&
-    (command.includes("共同") ||
-      /(?:投了|選了).*(?:哪|什麼)|(?:哪|什麼).*(?:投票|選擇|餐廳)/.test(
-        command,
-      ))
-  ) {
-    await replyLineMessage(
-      event.replyToken,
-      voteDetailsText(await todayVoteStatus()),
-    );
-  } else if (command === "\u50ac\u7968") {
-    const identity = await lineIdentity(target);
-    if (!identity) {
+  } else {
+    const nudge = parseNudge(message, command);
+    if (nudge) {
+      await handleNudge(event, nudge);
+      return;
+    }
+    if (
+      !isAiControlRequest(command) &&
+      (command.includes("共同") ||
+        /(?:投了|選了).*(?:哪|什麼)|(?:哪|什麼).*(?:投票|選擇|餐廳)/.test(
+          command,
+        ))
+    ) {
       await replyLineMessage(
         event.replyToken,
-        "\u5148\u544a\u8a34\u6211\u4f60\u662f\u8ab0\uff1a\u50b3\u300c\u6211\u662f\u5a01\u5a01\u300d\u6216\u300c\u6211\u662f\u5c0f\u8607\u8607\u300d\u3002",
+        voteDetailsText(await todayVoteStatus()),
       );
       return;
     }
-    const status = await todayVoteStatus();
-    const other =
-      identity === "\u5a01\u5a01" ? "\u5c0f\u8607\u8607" : "\u5a01\u5a01";
-    if (status.counts[identity] === 0) {
-      await replyLineMessage(
-        event.replyToken,
-        "請先完成自己的投票，再使用催票功能。",
-      );
-    } else if (status.counts[other] > 0) {
-      await replyLineMessage(event.replyToken, battleText(status));
-    } else {
-      const otherTarget = await lineTargetForUser(other);
-      if (!otherTarget) {
-        await replyLineMessage(
-          event.replyToken,
-          `${other}尚未綁定 LINE 身分，目前無法單獨提醒。`,
-        );
-        return;
-      }
-      const nudge = `${identity}已完成投票，想請${other}也選擇今天想吃的餐廳。`;
-      await pushLineText(nudge, [otherTarget]);
-      await replyLineMessage(event.replyToken, `已提醒${other}投票。`);
-    }
-  } else {
-    const message = event.message.text.trim();
     const privateValues = [
       target,
       event.source?.userId,

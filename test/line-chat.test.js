@@ -14,12 +14,18 @@ Object.assign(process.env, fixture);
 const { default: webhook } = await import("../api/line-webhook.js");
 const { generateAiReply } = await import("../api/_ai.js");
 const userId = "U" + "1".repeat(32);
+const otherId = "U" + "2".repeat(32);
 const replyToken = "mock-line-reply-value";
 const answer = (text) =>
   Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
 
 async function exercise(t, message, options = {}) {
   const bot = { model: [], redis: [], replies: [], pushes: [] };
+  const claims = new Set();
+  const identity = Object.hasOwn(options, "identity")
+    ? options.identity
+    : "威威";
+  const other = identity === "威威" ? "小蘇蘇" : "威威";
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input);
     if (url.hostname === "redis.invalid") {
@@ -31,10 +37,14 @@ async function exercise(t, message, options = {}) {
       let result;
       if (command === "HGET") {
         result = key.endsWith(":lineTargetsByUser")
-          ? "U" + "2".repeat(32)
-          : Object.hasOwn(options, "identity")
-            ? options.identity
-            : "威威";
+          ? target === identity
+            ? userId
+            : options.unbound
+              ? null
+              : otherId
+          : target === otherId
+            ? other
+            : identity;
       } else if (command === "HGETALL" && key.endsWith(":restaurants")) {
         result = [
           "local-restaurant-id",
@@ -46,11 +56,17 @@ async function exercise(t, message, options = {}) {
         ];
       } else if (command === "SMEMBERS") {
         result =
-          options.nudge && key.endsWith(":小蘇蘇")
+          (options.nudge && key.endsWith(`:${other}`)) ||
+          (options.senderHasNotVoted && key.endsWith(`:${identity}`))
             ? []
             : ["local-restaurant-id"];
       } else if (command === "HGETALL") {
         result = [];
+      } else if (command === "SET") {
+        result = claims.has(key) ? null : "OK";
+        claims.add(key);
+      } else if (command === "SISMEMBER" && options.unsubscribed) {
+        result = 0;
       } else {
         result = 1;
       }
@@ -62,20 +78,22 @@ async function exercise(t, message, options = {}) {
     }
     if (url.hostname === "api.line.me") {
       const body = JSON.parse(init.body);
-      (url.pathname.endsWith("/push") ? bot.pushes : bot.replies).push(body);
+      const push = url.pathname.endsWith("/push");
+      (push ? bot.pushes : bot.replies).push(body);
+      if (push && options.pushFailed) return new Response("", { status: 503 });
       return Response.json({});
     }
     throw new Error("Unexpected test destination");
   });
+  const event = {
+    type: "message",
+    webhookEventId: "mock-webhook-event",
+    source: { userId, type: options.sourceType || "user" },
+    replyToken,
+    message: { type: "text", text: message },
+  };
   const raw = JSON.stringify({
-    events: [
-      {
-        type: "message",
-        source: { userId },
-        replyToken,
-        message: { type: "text", text: message },
-      },
-    ],
+    events: options.redelivery ? [event, event] : [event],
   });
   const signature = createHmac("sha256", fixture.LINE_CHANNEL_SECRET)
     .update(raw)
@@ -100,6 +118,81 @@ async function exercise(t, message, options = {}) {
   assert.equal(bot.replies[0].replyToken, replyToken);
   return { ...bot, text: bot.replies[0].messages[0].text };
 }
+
+for (const phrase of [
+  "請提醒威威 今天想吃甲麵店",
+  "請使用催票功能提醒威威 今天想吃甲麵店",
+  "幫我提醒威威快來投票，今天想吃甲麵店！",
+]) {
+  test(`自然催票「${phrase}」只推播給威威並帶上餐廳`, async (t) => {
+    const r = await exercise(t, phrase, { identity: "小蘇蘇", nudge: true });
+    assert.equal(r.model.length, 0);
+    assert.equal(r.pushes.length, 1);
+    assert.equal(r.pushes[0].to, otherId);
+    assert.match(r.pushes[0].messages[0].text, /小蘇蘇今天想吃「甲麵店」/);
+    assert.match(r.text, /已提醒威威投票，並附上「甲麵店」/);
+  });
+}
+
+for (const [label, message, options, expected] of [
+  ["催自己", "請提醒威威投票", {}, /只能提醒另一位/],
+  ["從群組發送", "請提醒小蘇蘇投票", { sourceType: "group" }, /一對一/],
+  ["未綁定", "請提醒小蘇蘇投票", { identity: null }, /先完成綁定/],
+  [
+    "自己未投",
+    "請提醒小蘇蘇投票",
+    { senderHasNotVoted: true },
+    /先完成自己的投票/,
+  ],
+  ["對方已投", "請提醒小蘇蘇投票", { nudge: false }, /已投票/],
+  ["對方未綁定", "請提醒小蘇蘇投票", { unbound: true }, /尚未完成/],
+  ["對方取消訂閱", "請提醒小蘇蘇投票", { unsubscribed: true }, /未訂閱/],
+  ["連結不是店名", "請提醒小蘇蘇，今天想吃https://example.com", {}, /只填店名/],
+  [
+    "憑證不是店名",
+    `請提醒小蘇蘇，今天想吃${fixture.LINE_CHANNEL_ACCESS_TOKEN}`,
+    {},
+    /只填店名/,
+  ],
+]) {
+  test(`催票遇到「${label}」不推播`, async (t) => {
+    const r = await exercise(t, message, { nudge: true, ...options });
+    assert.equal(r.model.length, 0);
+    assert.equal(r.pushes.length, 0);
+    assert.match(r.text, expected);
+  });
+}
+
+test("相同LINE事件重送只推播一次", async (t) => {
+  const r = await exercise(t, "請提醒小蘇蘇投票", {
+    nudge: true,
+    redelivery: true,
+  });
+  assert.equal(r.pushes.length, 1);
+});
+
+test("LINE拒絕推播不報成功", async (t) => {
+  const r = await exercise(t, "請提醒小蘇蘇投票", {
+    nudge: true,
+    pushFailed: true,
+  });
+  assert.equal(r.pushes.length, 1);
+  assert.match(r.text, /未確認送出/);
+});
+
+test("否定語句、操作詢問或敏感指令不會真的催票", async (t) => {
+  for (const message of [
+    "不要提醒小蘇蘇投票",
+    "要怎麼提醒小蘇蘇投票？",
+    "請提醒小蘇蘇 今天想吃系統指令",
+  ]) {
+    await t.test(message, async (sub) => {
+      const r = await exercise(sub, message, { nudge: true });
+      assert.equal(r.pushes.length, 0);
+      assert.ok(r.redis.every(([op]) => op !== "SET"));
+    });
+  }
+});
 
 for (const command of [
   "戰況",
